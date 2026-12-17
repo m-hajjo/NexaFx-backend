@@ -53,6 +53,7 @@ export class ExchangeRatesService {
     private readonly currenciesService: CurrenciesService,
     private readonly providerClient: ExchangeRatesProviderClient,
     private readonly configService: ConfigService,
+    private readonly currencyPairService: CurrencyPairService,
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
     @InjectRepository(ExchangeRateSnapshot)
     private readonly snapshotRepository: Repository<ExchangeRateSnapshot>,
@@ -245,20 +246,8 @@ export class ExchangeRatesService {
    * Return supported currency pairs
    */
   async getSupportedPairs(): Promise<string[]> {
-    return [
-      'XLM-NGN',
-      'NGN-XLM',
-      'XLM-USD',
-      'USD-XLM',
-      'XLM-EUR',
-      'EUR-XLM',
-      'XLM-GBP',
-      'GBP-XLM',
-      'USDC-NGN',
-      'NGN-USDC',
-      'USDT-NGN',
-      'NGN-USDT',
-    ];
+    const pairs = await this.currencyPairService.findAll(true);
+    return pairs.map((p: any) => `${p.fromCurrencyCode}-${p.toCurrencyCode}`);
   }
 
   /**

@@ -10,6 +10,7 @@ import {
 import { ExchangeRatesService } from '../../exchange-rates/exchange-rates.service';
 import { StellarService } from '../../modules/stellar/stellar.service';
 import { RedisService } from '../../modules/redis/redis.service';
+import { CurrencyPairService } from '../../currencies/services/currency-pair.service';
 import Decimal from 'decimal.js';
 
 export interface FeeBreakdown {
@@ -73,6 +74,7 @@ export class FeeEstimatorService {
     private readonly exchangeRatesService: ExchangeRatesService,
     private readonly stellarService: StellarService,
     private readonly redisService: RedisService,
+    private readonly currencyPairService: CurrencyPairService,
   ) {}
 
   async estimateTransaction(
@@ -96,6 +98,7 @@ export class FeeEstimatorService {
       params.amount,
     );
 
+    const isDeposit = params.type === TransactionType.DEPOSIT;
     const exchangeRate = isSwap
       ? (
           await this.exchangeRatesService.getFreshRate(
@@ -104,9 +107,27 @@ export class FeeEstimatorService {
           )
         ).rate
       : null;
-    const toAmount = new Decimal(params.amount).times(exchangeRate ?? 1);
-    const totalFees = new Decimal(platformFee.feeAmount);
+    let toAmount = new Decimal(params.amount).times(exchangeRate ?? 1);
+    if (isSwap) {
+      try {
+        const pair = await this.currencyPairService.validatePair(fromCurrency, toCurrency);
+        toAmount = toAmount.times(
+          new Decimal(1).minus(new Decimal(pair.spreadPercent).div(100)),
+        );
+      } catch {
+        // Keep base quote when pair config is unavailable.
+      }
+    }
+
+    const platformFeeAmount = new Decimal(platformFee.feeAmount);
+    const totalFees = platformFeeAmount;
     const zeroFee = new Decimal(0);
+    const recipientReceives = isDeposit
+      ? new Decimal(params.amount).minus(platformFeeAmount)
+      : toAmount;
+    const totalDeducted = isDeposit
+      ? new Decimal(params.amount)
+      : new Decimal(params.amount).plus(totalFees);
 
     const result: FeeEstimateResult = {
       fromAmount: params.amount.toFixed(8),
@@ -114,12 +135,12 @@ export class FeeEstimatorService {
       toAmount: toAmount.toFixed(8),
       toCurrency,
       recipient: {
-        receives: toAmount.toFixed(8),
+        receives: recipientReceives.toFixed(8),
         currency: toCurrency,
       },
       fees: {
         platformFee: {
-          amount: platformFee.feeAmount.toFixed(8),
+          amount: platformFeeAmount.toFixed(8),
           currency: fromCurrency,
           percent:
             platformFee.feeType === FeeType.PERCENTAGE
@@ -141,9 +162,7 @@ export class FeeEstimatorService {
         },
       },
       exchangeRate,
-      totalDeducted: new Decimal(params.amount)
-        .plus(totalFees)
-        .toFixed(8),
+      totalDeducted: totalDeducted.toFixed(8),
       validForSeconds: ESTIMATE_TTL_SECONDS,
     };
 
@@ -254,46 +273,6 @@ export class FeeEstimatorService {
       estimates,
       totalFees: totalFees.toFixed(8),
       feeCurrency: estimates[0]?.fromCurrency ?? 'XLM',
-    };
-  }
-
-  async checkEstimateDrift(
-    userId: string,
-    params: Record<string, unknown>,
-  ): Promise<{ drifted: boolean; currentEstimate: FeeEstimateResult | null }> {
-    const cacheKey = this.redisService.key(
-      'estimate',
-      `${userId}:${this.hashParams(params)}`,
-    );
-    const cached = await this.redisService.getJson<FeeEstimateResult>(cacheKey);
-
-    if (!cached) {
-      return { drifted: false, currentEstimate: null };
-    }
-
-    const currentEstimate = await this.estimateTransaction(userId, {
-      type: params.type as TransactionType,
-      amount: params.amount as number,
-      currency: params.currency as string,
-      toCurrency: params.toCurrency as string | undefined,
-    });
-
-    const oldTotal = new Decimal(cached.fees.total.amount);
-    const newTotal = new Decimal(currentEstimate.fees.total.amount);
-
-    if (oldTotal.isZero()) {
-      return { drifted: false, currentEstimate };
-    }
-
-    const driftPercent = newTotal
-      .minus(oldTotal)
-      .abs()
-      .div(oldTotal)
-      .times(100);
-
-    return {
-      drifted: driftPercent.greaterThan(2),
-      currentEstimate,
     };
   }
 
